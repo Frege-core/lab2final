@@ -3,19 +3,29 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <vector>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 const int PORT = 5000;
-const int TIMEOUT_SECONDS = 10;
-const std::size_t MAX_MESSAGE_LENGTH = 128;
+const int TIMEOUT_SECONDS = 300;
+const std::size_t MAX_MESSAGE_LENGTH = 512;
+const std::size_t MAX_LINE_LENGTH = 1024;
+const std::size_t MAX_HISTORY_SIZE = 100;
 
 enum class ServerState {
     WAITING_FOR_REQUEST,
     PROCESSING_REQUEST,
     SENDING_RESPONSE,
-    ERROR
+    ERROR,
+    CLOSING
+};
+
+struct HistoryEntry {
+    std::size_t number;
+    std::string text;
+    std::string server_reply;
 };
 
 bool set_socket_timeout(int socket_fd) {
@@ -38,13 +48,13 @@ bool set_socket_timeout(int socket_fd) {
     return true;
 }
 
-bool send_all(int socket_fd, const std::string& message) {
+bool send_all(int socket_fd, const std::string& data) {
     std::size_t total_sent = 0;
 
-    while (total_sent < message.size()) {
+    while (total_sent < data.size()) {
         ssize_t sent = send(socket_fd,
-                            message.c_str() + total_sent,
-                            message.size() - total_sent,
+                            data.data() + total_sent,
+                            data.size() - total_sent,
                             MSG_NOSIGNAL);
 
         if (sent < 0) {
@@ -83,7 +93,7 @@ bool receive_line(int socket_fd, std::string& message) {
                 continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                std::cerr << "Timeout: no message received in time.\n";
+                std::cerr << "Timeout: client did not send a complete message.\n";
             } else {
                 std::cerr << "recv error: " << std::strerror(errno) << '\n';
             }
@@ -91,11 +101,14 @@ bool receive_line(int socket_fd, std::string& message) {
         }
 
         if (symbol == '\n') {
+            if (!message.empty() && message.back() == '\r') {
+                message.pop_back();
+            }
             return true;
         }
 
-        if (message.size() >= MAX_MESSAGE_LENGTH) {
-            std::cerr << "Error: incoming message is too long.\n";
+        if (message.size() >= MAX_LINE_LENGTH) {
+            std::cerr << "Error: incoming line is too long.\n";
             return false;
         }
 
@@ -103,44 +116,102 @@ bool receive_line(int socket_fd, std::string& message) {
     }
 }
 
-void handle_client(int client_socket) {
+std::string make_history_response(const std::vector<HistoryEntry>& history) {
+    std::string response = "HISTORY_BEGIN\n";
+
+    if (history.empty()) {
+        response += "HISTORY_EMPTY\n";
+    } else {
+        for (const HistoryEntry& entry : history) {
+            response += "HISTORY_LINE " + std::to_string(entry.number)
+                        + ": Client: " + entry.text + "\n";
+            response += "HISTORY_LINE " + std::to_string(entry.number)
+                        + ": Server: " + entry.server_reply + "\n";
+        }
+    }
+
+    response += "HISTORY_END\n";
+    return response;
+}
+
+void handle_client(int client_socket,
+                   std::vector<HistoryEntry>& history,
+                   std::size_t& next_message_number) {
     ServerState state = ServerState::WAITING_FOR_REQUEST;
     std::string request;
+    std::string response;
+    std::string error_text;
+    bool close_after_response = false;
 
-    while (true) {
+    while (state != ServerState::CLOSING) {
         switch (state) {
             case ServerState::WAITING_FOR_REQUEST:
                 std::cout << "Server state 1: waiting for a request.\n";
                 if (!receive_line(client_socket, request)) {
-                    return;
+                    state = ServerState::CLOSING;
+                    break;
                 }
+                state = ServerState::PROCESSING_REQUEST;
+                break;
 
-                if (request == "PING") {
-                    state = ServerState::PROCESSING_REQUEST;
+            case ServerState::PROCESSING_REQUEST:
+                if (request.rfind("MSG ", 0) == 0) {
+                    std::string text = request.substr(4);
+
+                    if (text.empty() || text.size() > MAX_MESSAGE_LENGTH) {
+                        error_text = "Message must contain 1 to 512 bytes.";
+                        state = ServerState::ERROR;
+                        break;
+                    }
+
+                    std::string server_reply = "Message accepted.";
+                    history.push_back({next_message_number, text, server_reply});
+                    std::cout << "Accepted message #" << next_message_number
+                              << ": " << text << '\n';
+                    ++next_message_number;
+
+                    if (history.size() > MAX_HISTORY_SIZE) {
+                        history.erase(history.begin());
+                    }
+
+                    response = "ACK " + std::to_string(history.back().number)
+                               + ": " + server_reply + " Your message: " + text + "\n";
+                    state = ServerState::SENDING_RESPONSE;
+                } else if (request == "HISTORY") {
+                    response = make_history_response(history);
+                    state = ServerState::SENDING_RESPONSE;
+                } else if (request == "QUIT") {
+                    response = "BYE\n";
+                    close_after_response = true;
+                    state = ServerState::SENDING_RESPONSE;
                 } else {
+                    error_text = "Unknown request. Use MSG, HISTORY or QUIT.";
                     state = ServerState::ERROR;
                 }
                 break;
 
-            case ServerState::PROCESSING_REQUEST:
-                std::cout << "Server state 2.1: PING received and accepted.\n";
+            case ServerState::ERROR:
+                std::cerr << "Server state ERROR: " << error_text << '\n';
+                response = "ERROR " + error_text + "\n";
                 state = ServerState::SENDING_RESPONSE;
                 break;
 
             case ServerState::SENDING_RESPONSE:
-                std::cout << "Server state 3: sending PONG.\n";
-                if (!send_all(client_socket, "PONG\n")) {
-                    return;
+                std::cout << "Server state 3: sending response.\n";
+                if (!send_all(client_socket, response)) {
+                    state = ServerState::CLOSING;
+                    break;
                 }
-                state = ServerState::WAITING_FOR_REQUEST;
+
+                response.clear();
+                if (close_after_response) {
+                    state = ServerState::CLOSING;
+                } else {
+                    state = ServerState::WAITING_FOR_REQUEST;
+                }
                 break;
 
-            case ServerState::ERROR:
-                std::cerr << "Server state 2.2: unknown request: " << request << '\n';
-                if (!send_all(client_socket, "ERROR\n")) {
-                    return;
-                }
-                state = ServerState::WAITING_FOR_REQUEST;
+            case ServerState::CLOSING:
                 break;
         }
     }
@@ -185,6 +256,9 @@ int main() {
     std::cout << "Server is listening on port " << PORT << ".\n";
     std::cout << "Waiting for a client. Press Ctrl+C to stop.\n";
 
+    std::vector<HistoryEntry> history;
+    std::size_t next_message_number = 1;
+
     while (true) {
         sockaddr_in client_address{};
         socklen_t client_address_length = sizeof(client_address);
@@ -209,7 +283,7 @@ int main() {
         std::cout << "Client connected: " << client_ip << '\n';
 
         if (set_socket_timeout(client_socket)) {
-            handle_client(client_socket);
+            handle_client(client_socket, history, next_message_number);
         }
 
         close(client_socket);
@@ -217,5 +291,5 @@ int main() {
     }
 
     close(server_socket);
-    return 0;
+    return 1;
 }
